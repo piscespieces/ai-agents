@@ -50,7 +50,38 @@ module Agents
       @context_wrapper.callback_manager.emit_tool_start(@tool.name, args)
 
       begin
-        result = @tool.execute(tool_context, **args.transform_keys(&:to_sym))
+        # What Happened
+        # - RubyLLM asks every tool to expose a call method that receives only keyword arguments parsed from the model output.
+
+        # Why It Failed
+
+        # - Our Agents::ToolWrapper#call always created a tool_context and then called @tool.execute(tool_context, **kwargs).
+        # - Tools built on Agents::Tool expect that positional context parameter, but MCP tools (like RubyLLM::MCP::Tool) declare def execute(**params)—they accept only keyword
+        #   args.
+        # - When the wrapper passed the extra positional tool_context, Ruby raised “wrong number of arguments (given 1, expected 0)”.
+
+        # How We Fixed It
+
+        # - Inside the wrapper we now look at the wrapped tool’s execute signature: @tool.method(:execute).parameters.
+        # - If the signature lists any positional parameters (req, opt, or rest), we keep passing the context (@tool.execute(tool_context, **kwargs)).
+        # - Otherwise we call the tool with just the keyword args (@tool.execute(**kwargs)).
+        # - That lets Agents tools still receive their context while MCP tools run without errors.
+
+        # Result
+
+        # - The tool wrapper adapts to whatever tool it wraps.
+        # - MCP calls (like your Google Calendar tool) execute successfully again.
+        # - No changes were needed in RubyLLM, MCP, or the tools themselves.
+
+        symbolized_args = args.transform_keys(&:to_sym)
+        execute_params = @tool.method(:execute).parameters
+        accepts_positional = execute_params.any? { |type, _| %i[req opt rest].include?(type) }
+
+        result = if accepts_positional
+                   @tool.execute(tool_context, **symbolized_args)
+                 else
+                   @tool.execute(**symbolized_args)
+                 end
         @context_wrapper.callback_manager.emit_tool_complete(@tool.name, result)
         result
       rescue StandardError => e
